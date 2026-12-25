@@ -9,7 +9,7 @@ import mediapipe as mp
 import numpy as np
 import plotly.graph_objects as go
 import torch
-from dash import Dash, Input, Output, dcc, html
+from dash import Patch, ctx, Dash, Input, Output, dcc, html
 from flask import Response
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
@@ -68,6 +68,25 @@ KAMERA = 0
 state = {"jpg": None, "pose": None, "info": "Membuka kamera...", "fps": 0.0}
 
 
+class Halus:  # One Euro filter: stabil saat diam, responsif saat bergerak
+    def __init__(self, cutoff, beta):
+        self.c, self.b, self.x = cutoff, beta, None
+
+    def reset(self):
+        self.x = None
+
+    def __call__(self, x, t):
+        if self.x is None:
+            self.x, self.dx, self.t = x, np.zeros_like(x), t
+            return x
+        dt = max(t - self.t, 1e-3)
+        a = lambda c: 1 / (1 + 1 / (2 * np.pi * c * dt))
+        self.dx = self.dx + a(1.0) * ((x - self.x) / dt - self.dx)
+        self.x = self.x + a(self.c + self.b * np.abs(self.dx)) * (x - self.x)
+        self.t = t
+        return self.x.astype(np.float32)
+
+
 def kamera():
     cap = cv2.VideoCapture(KAMERA)
     if not cap.isOpened():
@@ -77,7 +96,7 @@ def kamera():
         base_options=mp_python.BaseOptions(
             model_asset_buffer=(ROOT / "models/pose_landmarker_lite.task").read_bytes()),
         running_mode=vision.RunningMode.VIDEO, num_poses=1)
-    halus, last_ts = None, -1
+    f2, f3, last_ts = Halus(1.5, 5.0), Halus(1.0, 3.0), -1
     with vision.PoseLandmarker.create_from_options(opts) as det:
         while True:
             ok, frame = cap.read()
@@ -94,10 +113,11 @@ def kamera():
             if res.pose_landmarks:
                 lm = res.pose_landmarks[0]
                 p2 = np.array([[lm[i].x, lm[i].y] for i in IDX], dtype=np.float32)
+                p2 = f2(p2, ts / 1000)
                 x = torch.from_numpy(normalisasi(p2[None]).reshape(1, -1).astype(np.float32))
                 with torch.no_grad():
                     p3 = model(x).numpy().reshape(17, 3)
-                halus = p3 if halus is None else 0.5 * halus + 0.5 * p3
+                halus = f3(p3, ts / 1000)
                 h, w = frame.shape[:2]
                 for px, py in p2:
                     cv2.circle(frame, (int(px * w), int(py * h)), 5, (0, 220, 255), -1)
@@ -106,7 +126,9 @@ def kamera():
                 state["info"] = "Seluruh badan terlihat." if utuh else \
                     "Kaki belum terlihat. Mundur agar hasil 3D lebih akurat."
             else:
-                halus, state["pose"] = None, None
+                f2.reset()
+                f3.reset()
+                state["pose"] = None
                 state["info"] = "Belum ada orang terdeteksi."
             state["jpg"] = cv2.imencode(".jpg", frame)[1].tobytes()
 
@@ -214,7 +236,7 @@ app.layout = html.Main([
             html.H2("Kamera"), html.Img(src="/video", alt="Video kamera"), html.P(id="fps")]),
         html.Section(className="panel", children=[
             dcc.RadioItems(id="sudut", options=list(SUDUT), value="Serong", className="seg"),
-            dcc.Graph(id="pose3d", figure=figur(None), style={"height": "490px"},
+            dcc.Graph(id="pose3d", figure=figur(np.full((17, 3), np.nan)), style={"height": "490px"},
                       config={"displayModeBar": False}),
             html.P("Biru: kiri badan. Oranye: kanan. Seret untuk memutar.")]),
     ]),
@@ -227,16 +249,27 @@ app.layout = html.Main([
             *[html.Tr([html.Td(v) for v in baris]) for baris in HASIL]]),
         html.P("Makin kecil makin baik. Label pembanding berasal dari MediaPipe, "
                "dengan data satu orang dalam satu sesi rekaman.")]),
-    dcc.Interval(id="tik", interval=150),
+    dcc.Interval(id="tik", interval=80),
 ])
 
 
-@app.callback(Output("pose3d", "figure"), Output("info", "children"),
-              Output("sendi", "children"), Output("fps", "children"),
-              Input("tik", "n_intervals"), Input("sudut", "value"))
-def perbarui(_, sudut):
+@app.callback(Output("pose3d", "figure"), Input("tik", "n_intervals"), Input("sudut", "value"))
+def gerak(n, sudut):
     p = state["pose"]
-    return figur(p, sudut), state["info"], kartu_sudut(p), f"{state['fps']:.0f} frame per detik"
+    fig = figur(np.full((17, 3), np.nan) if p is None else p, sudut)
+    if not n or ctx.triggered_id == "sudut":
+        return fig
+    ubah = Patch()  # kirim titiknya saja, bukan seluruh grafik
+    for i, garis in enumerate(fig.data):
+        for k in "xyz":
+            ubah["data"][i][k] = garis[k]
+    return ubah
+
+
+@app.callback(Output("info", "children"), Output("sendi", "children"),
+              Output("fps", "children"), Input("tik", "n_intervals"))
+def teks(_):
+    return state["info"], kartu_sudut(state["pose"]), f"{state['fps']:.0f} frame per detik"
 
 
 if __name__ == "__main__":
